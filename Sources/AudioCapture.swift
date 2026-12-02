@@ -2,7 +2,11 @@ import Foundation
 import AVFoundation
 
 /// 麦克风采集。把通话里的输入音频转成 16kHz / 单声道 / Int16 PCM 帧，交给上行通道。
-/// 只在通话音频会话内运行，挂断即停。
+///
+/// CallKit 环境下的采集有三处必须处理，否则会永久静音：
+///   1. 通话中来了真电话 / 切后台 → AVAudioSession 中断，tap 直接死。要接 interruption 通知，恢复时重建。
+///   2. 切换音频路由（插耳机、接蓝牙）→ engine 配置变化。要接 routeChange 和配置变化通知。
+///   3. 全双工下的自听与回授 → 开 voice processing（AEC），否则 AI 说话时上行会卡。
 public final class AudioCapture {
 
     public struct Frame {
@@ -23,12 +27,16 @@ public final class AudioCapture {
     public var onFrame: ((Frame) -> Void)?
     /// 音量回调，0...1，给界面画波形用。主线程。
     public var onLevel: ((Float) -> Void)?
+    /// 采集是否在跑（中断时会变 false，恢复后变 true）。
+    public var onStateChange: ((Bool) -> Void)?
 
     public private(set) var isRunning = false
 
     private let engine = AVAudioEngine()
     private var converter: AVAudioConverter?
     private var pending = Data()
+    private var observers: [NSObjectProtocol] = []
+    private var rebuilding = false
 
     private let targetFormat = AVAudioFormat(commonFormat: .pcmFormatInt16,
                                              sampleRate: 16_000,
@@ -41,13 +49,32 @@ public final class AudioCapture {
 
     public func start() throws {
         guard !isRunning else { return }
+        try activateSession()
+        observeSystemEvents()
+        try attachAndRun()
+        isRunning = true
+    }
 
+    public func stop() {
+        guard isRunning else { return }
+        removeObservers()
+        stopEngine()
+        try? AVAudioSession.sharedInstance().setActive(false,
+                                                    options: [.notifyOthersOnDeactivation])
+        isRunning = false
+    }
+
+    // MARK: - 会话与引擎
+
+    private func activateSession() throws {
         let session = AVAudioSession.sharedInstance()
         try session.setCategory(.playAndRecord,
                                 mode: .voiceChat,
                                 options: [.defaultToSpeaker, .allowBluetooth])
         try session.setActive(true)
+    }
 
+    private func attachAndRun() throws {
         let input = engine.inputNode
         let inputFormat = input.outputFormat(forBus: 0)
         guard inputFormat.sampleRate > 0, inputFormat.channelCount > 0 else {
@@ -59,6 +86,14 @@ public final class AudioCapture {
         converter.sampleRateConverterQuality = AVAudioQuality.high.rawValue
         self.converter = converter
 
+        // 回声消除。开不了就退回 session 的 voiceChat 模式，不阻断采集。
+        do {
+            try input.setVoiceProcessingEnabled(true)
+        } catch {
+            // 模拟器、部分旧设备不支持，忽略
+        }
+
+        input.removeTap(onBus: 0)
         input.installTap(onBus: 0, bufferSize: 1024, format: inputFormat) { [weak self] buffer, _ in
             self?.handle(buffer)
         }
@@ -68,21 +103,103 @@ public final class AudioCapture {
             try engine.start()
         } catch {
             input.removeTap(onBus: 0)
-            converter = nil
             throw CaptureError.engineStartFailed(error.localizedDescription)
         }
-        isRunning = true
     }
 
-    public func stop() {
-        guard isRunning else { return }
+    private func stopEngine() {
+        if engine.isRunning { engine.stop() }
         engine.inputNode.removeTap(onBus: 0)
-        engine.stop()
         converter = nil
         pending.removeAll()
-        isRunning = false
-        try? AVAudioSession.sharedInstance().setActive(false,
-                                                    options: [.notifyOthersOnDeactivation])
+    }
+
+    // MARK: - 系统事件：中断、路由变化、引擎配置变化
+
+    private func observeSystemEvents() {
+        guard observers.isEmpty else { return }
+        let center = NotificationCenter.default
+        let session = AVAudioSession.sharedInstance()
+
+        observers.append(center.addObserver(forName: AVAudioSession.interruptionNotification,
+                                           object: session,
+                                           queue: .main) { [weak self] note in
+            self?.handleInterruption(note)
+        })
+
+        observers.append(center.addObserver(forName: AVAudioSession.routeChangeNotification,
+                                           object: session,
+                                           queue: .main) { [weak self] note in
+            self?.handleRouteChange(note)
+        })
+
+        observers.append(center.addObserver(forName: .AVAudioEngineConfigurationChange,
+                                           object: engine,
+                                           queue: .main) { [weak self] _ in
+            self?.scheduleRebuild()
+        })
+    }
+
+    private func removeObservers() {
+        let center = NotificationCenter.default
+        for token in observers { center.removeObserver(token) }
+        observers.removeAll()
+    }
+
+    private func handleInterruption(_ note: Notification) {
+        guard let info = note.userInfo,
+              let raw = info[AVAudioSessionInterruptionTypeKey] as? UInt,
+              let type = AVAudioSession.InterruptionType(rawValue: raw) else { return }
+
+        switch type {
+        case .began:
+            // 系统把音频抢走了（来电、闹钟、其它 App）。tap 已经死，先停。
+            stopEngine()
+            onStateChange?(false)
+
+        case .ended:
+            let rawOptions = info[AVAudioSessionInterruptionOptionKey] as? UInt ?? 0
+            let options = AVAudioSession.InterruptionOptions(rawValue: rawOptions)
+            guard options.contains(.shouldResume) else { return }
+            scheduleRebuild()
+
+        @unknown default:
+            break
+        }
+    }
+
+    private func handleRouteChange(_ note: Notification) {
+        guard let info = note.userInfo,
+              let raw = info[AVAudioSessionRouteChangeReasonKey] as? UInt,
+              let reason = AVAudioSession.RouteChangeReason(rawValue: raw) else { return }
+
+        switch reason {
+        case .newDeviceAvailable, .oldDeviceUnavailable, .override, .routeConfigurationChange:
+            scheduleRebuild()
+        default:
+            break
+        }
+    }
+
+    /// 重建：停引擎、重开会话、重装 tap。短时间内多次触发只跑一次。
+    private func scheduleRebuild() {
+        guard isRunning, !rebuilding else { return }
+        rebuilding = true
+
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { [weak self] in
+            guard let self = self else { return }
+            defer { self.rebuilding = false }
+            guard self.isRunning else { return }
+
+            self.stopEngine()
+            do {
+                try self.activateSession()
+                try self.attachAndRun()
+                self.onStateChange?(true)
+            } catch {
+                self.onStateChange?(false)
+            }
+        }
     }
 
     // MARK: - 转换与切帧
