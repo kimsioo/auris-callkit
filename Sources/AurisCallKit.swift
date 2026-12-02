@@ -1,0 +1,198 @@
+import Foundation
+import CallKit
+import AVFoundation
+
+/// 服务端连接配置。存在本机，不上传。
+public final class CallSettings: ObservableObject {
+    @Published public var baseURL: String {
+        didSet { UserDefaults.standard.set(baseURL, forKey: "auris.baseURL") }
+    }
+    @Published public var token: String {
+        didSet { UserDefaults.standard.set(token, forKey: "auris.token") }
+    }
+
+    public init() {
+        baseURL = UserDefaults.standard.string(forKey: "auris.baseURL") ?? ""
+        token = UserDefaults.standard.string(forKey: "auris.token") ?? ""
+    }
+
+    public var ready: Bool {
+        !baseURL.trimmingCharacters(in: .whitespaces).isEmpty && !token.isEmpty
+    }
+
+    func url(_ path: String, query: [String: String] = [:]) -> URL? {
+        var text = baseURL.trimmingCharacters(in: .whitespaces)
+        while text.hasSuffix("/") { text.removeLast() }
+        guard var comp = URLComponents(string: text + path) else { return nil }
+        if !query.isEmpty {
+            comp.queryItems = query.map { URLQueryItem(name: $0.key, value: $0.value) }
+        }
+        return comp.url
+    }
+}
+
+/// CallKit 接入。负责：轮询待拨号、弹来电界面、接听、播放语音、挂断。
+public final class CallCenter: NSObject, ObservableObject, CXProviderDelegate {
+    @Published public var state = "idle"
+    public var settings: CallSettings?
+
+    private var provider: CXProvider?
+    private var player: AVAudioPlayer?
+    private let controller = CXCallController()
+    private var timer: Timer?
+    private var callId: String?
+
+    /// 来电显示的名字
+    public var callerName: String = "砚川"
+
+    public override init() {
+        super.init()
+        let conf = CXProviderConfiguration(localizedName: callerName)
+        conf.supportsVideo = false
+        conf.maximumCallGroups = 1
+        conf.maximumCallsPerCallGroup = 1
+        conf.supportedHandleTypes = [CXHandle.HandleType.generic]
+        let p = CXProvider(configuration: conf)
+        p.setDelegate(self, queue: nil)
+        provider = p
+        state = "ready"
+    }
+
+    // MARK: - 轮询
+
+    /// 每 3 秒问一次服务端有没有待拨号。
+    /// 生产环境可换成 PushKit 的 VoIP 推送，延迟更低。
+    public func startPolling(interval: TimeInterval = 3) {
+        timer?.invalidate()
+        timer = Timer.scheduledTimer(withTimeInterval: interval, repeats: true) { [weak self] _ in
+            self?.poll()
+        }
+        state = "watching"
+    }
+
+    public func stopPolling() {
+        timer?.invalidate()
+        timer = nil
+        state = "idle"
+    }
+
+    func poll() {
+        guard let cfg = settings, cfg.ready, let url = cfg.url("/check") else { return }
+        var req = URLRequest(url: url)
+        req.timeoutInterval = 10
+        req.setValue(cfg.token, forHTTPHeaderField: "x-vox-token")
+        URLSession.shared.dataTask(with: req) { [weak self] data, _, _ in
+            guard let data = data,
+                  let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let pending = obj["pending"] as? [String: Any],
+                  let id = pending["callId"] as? String else { return }
+            DispatchQueue.main.async {
+                self?.callId = id
+                self?.ring()
+                self?.clearPending()
+            }
+        }.resume()
+    }
+
+    func clearPending() {
+        guard let cfg = settings, cfg.ready, let url = cfg.url("/clear") else { return }
+        var req = URLRequest(url: url)
+        req.setValue(cfg.token, forHTTPHeaderField: "x-vox-token")
+        URLSession.shared.dataTask(with: req).resume()
+    }
+
+    // MARK: - 来电
+
+    /// 让系统弹出全屏来电界面。锁屏、勿扰、耳机、车载都能接。
+    public func ring() {
+        guard let provider = provider else { state = "no provider"; return }
+        state = "pressed"
+
+        let handle = CXHandle(type: .generic, value: callerName)
+        let update = CXCallUpdate()
+        update.remoteHandle = handle
+        update.localizedCallerName = callerName
+        update.hasVideo = false
+        update.supportsHolding = false
+        update.supportsGrouping = false
+        update.supportsUngrouping = false
+
+        provider.reportNewIncomingCall(with: UUID(), update: update) { [weak self] error in
+            DispatchQueue.main.async {
+                if let error = error {
+                    self?.state = "in-fail: " + error.localizedDescription
+                } else {
+                    self?.state = "ringing"
+                }
+            }
+        }
+    }
+
+    /// 从 App 内主动拨出，同样走系统通话界面。
+    public func dial() {
+        state = "dialing"
+        let handle = CXHandle(type: .generic, value: callerName)
+        let action = CXStartCallAction(call: UUID(), handle: handle)
+        action.isVideo = false
+        controller.request(CXTransaction(action: action)) { [weak self] error in
+            DispatchQueue.main.async {
+                if let error = error {
+                    self?.state = "dial-fail: " + error.localizedDescription
+                } else {
+                    self?.state = "dial-ok"
+                }
+            }
+        }
+    }
+
+    // MARK: - 播放
+
+    /// 切到通话音频会话，请求服务端合成一句并播放。
+    public func speak(_ text: String) {
+        let session = AVAudioSession.sharedInstance()
+        try? session.setCategory(.playAndRecord, mode: .voiceChat,
+                                 options: [.defaultToSpeaker, .allowBluetooth])
+        try? session.setActive(true)
+
+        guard let cfg = settings, cfg.ready, let url = cfg.url("/say", query: ["text": text]) else {
+            state = "no server"
+            return
+        }
+
+        var req = URLRequest(url: url)
+        req.timeoutInterval = 30
+        req.setValue(cfg.token, forHTTPHeaderField: "x-vox-token")
+        state = "speaking"
+
+        URLSession.shared.dataTask(with: req) { [weak self] data, _, _ in
+            guard let data = data else { return }
+            DispatchQueue.main.async {
+                self?.player = try? AVAudioPlayer(data: data)
+                self?.player?.play()
+                self?.state = "playing"
+            }
+        }.resume()
+    }
+
+    // MARK: - CXProviderDelegate
+
+    public func providerDidReset(_ provider: CXProvider) {
+        state = "reset"
+    }
+
+    public func provider(_ provider: CXProvider, perform action: CXAnswerCallAction) {
+        state = "answered"
+        action.fulfill()
+    }
+
+    public func provider(_ provider: CXProvider, perform action: CXEndCallAction) {
+        state = "ended"
+        player?.stop()
+        action.fulfill()
+    }
+
+    public func provider(_ provider: CXProvider, perform action: CXStartCallAction) {
+        state = "started"
+        action.fulfill()
+    }
+}
