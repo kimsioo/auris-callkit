@@ -4,7 +4,8 @@ import AVFoundation
 /// 下行语音播放。收一块播一块，不等整句合成完。
 ///
 /// 服务端 /say 推下来的就是 PCM，不用解码：24kHz / 单声道 / 16bit。
-/// 中途可以随时 stop()，正在排队的块一起丢掉。
+/// 这里的采样率必须和服务端 audio_setting.sample_rate 完全一致，差一点就会变调。
+/// 服务端改了采样率，这里也要跟着改。
 public final class AudioPlayerStream {
 
     public enum PlayerError: Error {
@@ -12,8 +13,11 @@ public final class AudioPlayerStream {
         case engineStartFailed(String)
     }
 
-    /// 服务端推下来的采样率，跟 /say 保持一致。
-    public var sampleRate: Double = 24000
+    /// 与服务端 /say 的 audio_setting.sample_rate 对齐。
+    /// 服务端是 24000，这里就不能写 16000。
+    public static let serverSampleRate: Double = 24000
+
+    public var sampleRate: Double = AudioPlayerStream.serverSampleRate
 
     public private(set) var isPlaying = false
 
