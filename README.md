@@ -38,12 +38,24 @@ CXProvider.reportNewIncomingCall()
 
 上行和下行是两条独立连接：说话不会被回放卡住，回放也不会堵住采集。
 
-## 三个模块
+## 采集中断恢复
+
+CallKit 环境下的麦克风采集有三个坑，不处理就会永久静音：
+
+1. **通话中来真电话、切后台** → AVAudioSession 中断，tap 直接死。Apple 开发者论坛上反复出现的 561145187 就是这种。
+2. **插耳机、接蓝牙** → 路由变化，engine 配置跟着变，原来的 tap 格式对不上了。
+3. **AI 说话时上行被自己的声音堵住** → 不开回声消除，用户插话时 tap 会吐空块。
+
+现在三处都接上了：`interruptionNotification`、`routeChangeNotification`、`AVAudioEngineConfigurationChange`，任一触发就停引擎、重开会话、重装 tap；回声消除用 `inputNode.setVoiceProcessingEnabled(true)`，开不了就退回 session 的 voiceChat 模式。
+
+重建有 200ms 防抖，短时间多次触发只跑一次。
+
+## 六个模块
 
 | 文件 | 管什么 |
 |---|---|
 | `AurisCallKit.swift` | CallCenter：来电、接听、挂断，把上下行两条流接在通话生命周期上 |
-| `AudioCapture.swift` | 麦克风采集：重采样到 16k 单声道，按 320ms 切帧 |
+| `AudioCapture.swift` | 麦克风采集：重采样到 16k 单声道，按 320ms 切帧，负责中断恢复与 AEC |
 | `AudioUpstream.swift` | 上行通道：PCM 帧走 ws `/stream`，断线重连三次 |
 | `SayChannel.swift` | 下行通道：发文本，收 PCM 块 |
 | `AudioPlayerStream.swift` | 流式播放：收一块排一块，不等整句 |
@@ -84,12 +96,15 @@ call.startPolling()        // 推送不可用时的兼底，不需要可以不�
 - VoIP 推送需要 Apple 开发者账号（个人开发者计划）和 APNs 证书，证书还没配。代码就位，链路未通。
 - 鉴权只有一个静态口令 `x-vox-token`，生产级需要 TLS、令牌轮换、重放防护。
 - 静音判定在服务端（800ms），客户端不做 VAD。
+- 上行还是裸 PCM over ws，没上 Opus。一秒 32KB，蜂窝网络下不保险。
+- 中断恢复和 AEC 的代码就位，但**没在真机上跑过**。通话中来一通真电话能不能自己恢复，得实测。
 
 ## 下一步
 
-1. 灵动岛与锁屏状态：通话中显示波形和时长。
-2. 蓝牙切换：从耳机切到外放时不断流。
-3. 网络抖动下的抖动缓冲，避免弱网下语音卡顿。
+1. 上行换 Opus 编码，或者直接上 WebRTC。
+2. 灵动岛与锁屏状态：通话中显示波形和时长。
+3. 蓝牙切换：从耳机切到外放时不断流。
+4. 网络抖动下的抖动缓冲，避免弱网下语音卡顿。
 
 ## 许可
 
