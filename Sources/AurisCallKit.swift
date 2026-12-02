@@ -29,12 +29,29 @@ public final class CallSettings: ObservableObject {
         }
         return comp.url
     }
+
+    /// http 换成 ws，https 换成 wss。上行音频走这个。
+    func wsURL(_ path: String) -> URL? {
+        guard let http = url(path),
+              var comp = URLComponents(url: http, resolvingAgainstBaseURL: false) else { return nil }
+        comp.scheme = (http.scheme == "https") ? "wss" : "ws"
+        return comp.url
+    }
 }
 
-/// CallKit 接入。负责：轮询待拨号、弹来电界面、接听、播放语音、挂断。
+/// CallKit 接入。负责：轮询待拨号、弹来电界面、接听、上行采集、播放语音、挂断。
 public final class CallCenter: NSObject, ObservableObject, CXProviderDelegate {
     @Published public var state = "idle"
+    @Published public var upstreamState = "idle"
+    @Published public var level: Float = 0
     public var settings: CallSettings?
+
+    /// 上行：麦克风采集 + WebSocket 推送。接听时开，挂断时关。
+    public let capture = AudioCapture()
+    public let upstream = AudioUpstream()
+
+    /// 服务端回来的文本（转写、垫音、情绪向量），交给上层。
+    public var onServerText: ((String) -> Void)?
 
     private var provider: CXProvider?
     private var player: AVAudioPlayer?
@@ -55,6 +72,20 @@ public final class CallCenter: NSObject, ObservableObject, CXProviderDelegate {
         let p = CXProvider(configuration: conf)
         p.setDelegate(self, queue: nil)
         provider = p
+
+        capture.onFrame = { [weak self] frame in
+            self?.upstream.send(frame)
+        }
+        capture.onLevel = { [weak self] value in
+            self?.level = value
+        }
+        upstream.onStateChange = { [weak self] s in
+            self?.upstreamState = s.rawValue
+        }
+        upstream.onText = { [weak self] text in
+            self?.onServerText?(text)
+        }
+
         state = "ready"
     }
 
@@ -145,6 +176,34 @@ public final class CallCenter: NSObject, ObservableObject, CXProviderDelegate {
         }
     }
 
+    // MARK: - 上行采集
+
+    /// 接听后开麦：采集 16k 单声道 PCM，边采边推。
+    public func startAudio() {
+        guard let cfg = settings, cfg.ready else {
+            state = "no server"
+            return
+        }
+        guard let ws = cfg.wsURL("/stream") else {
+            state = "bad url"
+            return
+        }
+        upstream.connect(to: ws, token: cfg.token)
+        do {
+            try capture.start()
+            state = "listening"
+        } catch {
+            state = "mic-fail: " + error.localizedDescription
+        }
+    }
+
+    /// 挂断就关麦，会话交回去。
+    public func stopAudio() {
+        capture.stop()
+        upstream.close()
+        level = 0
+    }
+
     // MARK: - 播放
 
     /// 切到通话音频会话，请求服务端合成一句并播放。
@@ -177,22 +236,26 @@ public final class CallCenter: NSObject, ObservableObject, CXProviderDelegate {
     // MARK: - CXProviderDelegate
 
     public func providerDidReset(_ provider: CXProvider) {
+        stopAudio()
         state = "reset"
     }
 
     public func provider(_ provider: CXProvider, perform action: CXAnswerCallAction) {
         state = "answered"
+        startAudio()
         action.fulfill()
     }
 
     public func provider(_ provider: CXProvider, perform action: CXEndCallAction) {
         state = "ended"
         player?.stop()
+        stopAudio()
         action.fulfill()
     }
 
     public func provider(_ provider: CXProvider, perform action: CXStartCallAction) {
         state = "started"
+        startAudio()
         action.fulfill()
     }
 }
