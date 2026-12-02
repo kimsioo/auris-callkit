@@ -1,8 +1,8 @@
 # auris-callkit
 
-Auris 的手机端核心：用 CallKit 让 AI 真的打电话给你。
+Auris 的手机端核心：用 CallKit 让 AI 真的打电话给你，并且听得见你说话。
 
-本仓库只放两件事：**来电接入**和**语音播放**。界面、引导流程、配色一概不包含。
+本仓库只放三件事：**来电接入**、**麦克风上行**、**语音下行**。界面、引导流程、配色一概不包含。
 
 服务端在 [auris-core](https://github.com/kimsioo/auris-core)。
 
@@ -19,24 +19,39 @@ CallKit 不一样：它调的是系统级来电界面，锁屏、勿扰、耳机
 ## 工作流程
 
 ```
-服务端 /ring 挂一个待拨号标记
-        │
-        ▼
-手机端每 3 秒轮询 /check
-        │
-        ▼
-拿到 callId → CXProvider.reportNewIncomingCall()
-        │
-        ▼
+服务端发起通话
+   │  VoIP 推送（主）或者轮询 /check（备用）
+   ▼
+CXProvider.reportNewIncomingCall()
+   │
+   ▼
 系统弹出全屏来电界面
-        │
-        ▼
-用户接听 → AVAudioSession 切到 voiceChat → 请求 /say 拿语音播放
+   │
+   ▼
+用户接听
+   ├─► AVAudioEngine 取麦克风 → 16kHz / 单声道 / Int16 → 每 320ms 一帧 → ws /stream
+   └─► ws /say 收 PCM 块 → AVAudioPlayerNode 边收边播
+   │
+   ▼
+挂断 → 关麦、关流、释放缓冲
 ```
+
+上行和下行是两条独立连接：说话不会被回放卡住，回放也不会堵住采集。
+
+## 三个模块
+
+| 文件 | 管什么 |
+|---|---|
+| `AurisCallKit.swift` | CallCenter：来电、接听、挂断，把上下行两条流接在通话生命周期上 |
+| `AudioCapture.swift` | 麦克风采集：重采样到 16k 单声道，按 320ms 切帧 |
+| `AudioUpstream.swift` | 上行通道：PCM 帧走 ws `/stream`，断线重连三次 |
+| `SayChannel.swift` | 下行通道：发文本，收 PCM 块 |
+| `AudioPlayerStream.swift` | 流式播放：收一块排一块，不等整句 |
+| `PushKitBridge.swift` | VoIP 推送：替掉轮询，延迟从 3 秒降到即时 |
 
 ## 接入自己的 App
 
-1. 把 `Sources/AurisCallKit.swift` 拖进你的工程。
+1. 把 `Sources/` 下的文件拖进你的工程。
 2. 把 `Sources/AurisCallKit.entitlements` 里的 `com.apple.developer.pushkit.unrestricted-voip` 合到你的 entitlements（没有这个键，CallKit 用不了）。
 3. 在 Info.plist 里加 `UIBackgroundModes`：`audio`、`voip`。
 4. App 启动时：
@@ -45,38 +60,36 @@ CallKit 不一样：它调的是系统级来电界面，锁屏、勿扰、耳机
 let settings = CallSettings()
 let call = CallCenter()
 call.settings = settings
-call.startPolling()
+call.registerPush()        // 拿到 VoIP token，交给服务端保存
+call.startPolling()        // 推送不可用时的兼底，不需要可以不开
 ```
 
 5. 填好服务端地址与口令，点「打给我」就能试。
 
 ## 接口约定
 
-服务端需要提供三个路由：
-
-| 路由 | 作用 |
-|---|---|
-| `GET /check` | 返回 `{ pending: { callId } }` 或 `{ pending: null }` |
-| `GET /say?text=...` | 返回音频字节（audio/mpeg） |
-| `GET /clear` | 清掉待拨号标记，避免重复响铃 |
+| 路由 | 方式 | 作用 |
+|---|---|---|
+| `/stream?session=x` | WebSocket | 上行：推 16k 单声道 PCM 帧；收 `turn` / `reply` / `error` |
+| `/say` | WebSocket | 下行：发 `{"type":"say","text":"..."}`；收 PCM 二进制块 + `begin` / `end` |
+| `/check` | GET | 备用轮询：返回 `{ pending: { callId } }` 或 `{ pending: null }` |
+| `/clear` | GET | 清掉待拨号标记，避免重复响铃 |
+| `/say?text=...` | GET | 旧路：整段合成后返回音频字节（流式不可用时回退） |
 
 口令通过 `x-vox-token` 请求头传递。
 
 ## 当前边界
 
-- 本仓库当前只包含**下行**（服务端 → 手机）。上行音频采集（麦克风 → 服务端）尚未实现，在后续版本补上。
-- 来电唤醒目前用**轮询**（每 3 秒一次），不是推送。延迟上限 3 秒。
-- CallKit 需要真机调试，模拟器不会弹来电界面。
+- CallKit 与 PushKit 都需要**真机调试**，模拟器不会弹来电界面，也拿不到 voip token。
+- VoIP 推送需要 Apple 开发者账号（个人开发者计划）和 APNs 证书，证书还没配。代码就位，链路未通。
+- 鉴权只有一个静态口令 `x-vox-token`，生产级需要 TLS、令牌轮换、重放防护。
+- 静音判定在服务端（800ms），客户端不做 VAD。
 
-## 后续计划
+## 下一步
 
-以下三项需要 Apple 开发者账号（个人开发者计划），开通后即补：
-
-1. **PushKit VoIP 推送替代轮询**。用 `PKPushRegistry` 接收 voip 推送，服务端一个请求就能让手机即时响铃，延迟从 3 秒降到即时。
-2. **上行音频采集**。用 `AVAudioEngine` 取麦克风流，按帧上行，与服务端的全双工管线对接。
-3. **灵动岛与锁屏状态**。通话中在灵动岛显示波形和时长。
-
-在开发者账号到位前，本仓库用轮询实现同等功能，只是延迟不同。
+1. 灵动岛与锁屏状态：通话中显示波形和时长。
+2. 蓝牙切换：从耳机切到外放时不断流。
+3. 网络抖动下的抖动缓冲，避免弱网下语音卡顿。
 
 ## 许可
 
