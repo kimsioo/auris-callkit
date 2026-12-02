@@ -30,7 +30,7 @@ public final class CallSettings: ObservableObject {
         return comp.url
     }
 
-    /// http 换成 ws，https 换成 wss。上行音频走这个。
+    /// http 换成 ws，https 换成 wss。
     func wsURL(_ path: String) -> URL? {
         guard let http = url(path),
               var comp = URLComponents(url: http, resolvingAgainstBaseURL: false) else { return nil }
@@ -39,23 +39,34 @@ public final class CallSettings: ObservableObject {
     }
 }
 
-/// CallKit 接入。负责：轮询待拨号、弹来电界面、接听、上行采集、播放语音、挂断。
+/// CallKit 接入。
+///
+/// 来电两条路：VoIP 推送（主）和轮询（备用，推送不可用时）。
+/// 通话两条流：麦克风上行 /stream，合成语音下行 /say。
 public final class CallCenter: NSObject, ObservableObject, CXProviderDelegate {
     @Published public var state = "idle"
     @Published public var upstreamState = "idle"
+    @Published public var downstreamState = "idle"
     @Published public var level: Float = 0
     public var settings: CallSettings?
 
-    /// 上行：麦克风采集 + WebSocket 推送。接听时开，挂断时关。
+    /// 上行：麦克风采集 + WebSocket 推送。
     public let capture = AudioCapture()
     public let upstream = AudioUpstream()
+
+    /// 下行：文本进来，PCM 块出去。
+    public let sayChannel = SayChannel()
+    public let player = AudioPlayerStream()
+
+    /// VoIP 推送。
+    public let push = PushKitBridge()
+    @Published public var voipToken: String = ""
 
     /// 服务端回来的文本（转写、垫音、情绪向量），交给上层。
     public var onServerText: ((String) -> Void)?
 
     private var provider: CXProvider?
-    private var player: AVAudioPlayer?
-    private let controller = CXCallController()
+    private var controller = CXCallController()
     private var timer: Timer?
     private var callId: String?
 
@@ -73,6 +84,7 @@ public final class CallCenter: NSObject, ObservableObject, CXProviderDelegate {
         p.setDelegate(self, queue: nil)
         provider = p
 
+        // 上行
         capture.onFrame = { [weak self] frame in
             self?.upstream.send(frame)
         }
@@ -86,13 +98,35 @@ public final class CallCenter: NSObject, ObservableObject, CXProviderDelegate {
             self?.onServerText?(text)
         }
 
+        // 下行
+        sayChannel.onAudio = { [weak self] pcm in
+            self?.player.play(pcm)
+        }
+        sayChannel.onStateChange = { [weak self] s in
+            self?.downstreamState = s.rawValue
+        }
+
+        // 推送
+        push.onIncoming = { [weak self] _ in
+            self?.ring()
+        }
+        push.onToken = { [weak self] token in
+            self?.voipToken = token
+        }
+
         state = "ready"
     }
 
-    // MARK: - 轮询
+    // MARK: - 推送
 
-    /// 每 3 秒问一次服务端有没有待拨号。
-    /// 生产环境可换成 PushKit 的 VoIP 推送，延迟更低。
+    /// App 启动时调一次。拿到 token 交给服务端保存。
+    public func registerPush() {
+        push.register()
+    }
+
+    // MARK: - 轮询（备用）
+
+    /// 推送不可用时的兼底。每 3 秒问一次服务端有没有待拨号。
     public func startPolling(interval: TimeInterval = 3) {
         timer?.invalidate()
         timer = Timer.scheduledTimer(withTimeInterval: interval, repeats: true) { [weak self] _ in
@@ -184,11 +218,20 @@ public final class CallCenter: NSObject, ObservableObject, CXProviderDelegate {
             state = "no server"
             return
         }
-        guard let ws = cfg.wsURL("/stream") else {
-            state = "bad url"
-            return
+
+        if let ws = cfg.wsURL("/stream") {
+            upstream.connect(to: ws, token: cfg.token)
         }
-        upstream.connect(to: ws, token: cfg.token)
+        if let say = cfg.wsURL("/say") {
+            sayChannel.connect(to: say, token: cfg.token)
+        }
+
+        do {
+            try player.start()
+        } catch {
+            state = "player-fail: " + error.localizedDescription
+        }
+
         do {
             try capture.start()
             state = "listening"
@@ -201,13 +244,21 @@ public final class CallCenter: NSObject, ObservableObject, CXProviderDelegate {
     public func stopAudio() {
         capture.stop()
         upstream.close()
+        sayChannel.close()
+        player.stop()
         level = 0
     }
 
     // MARK: - 播放
 
-    /// 切到通话音频会话，请求服务端合成一句并播放。
+    /// 说一句。优先走流式（首块到就开声）；流式通道没连上才回退到整段合成。
     public func speak(_ text: String) {
+        if sayChannel.state == .open {
+            sayChannel.say(text)
+            state = "speaking-stream"
+            return
+        }
+
         let session = AVAudioSession.sharedInstance()
         try? session.setCategory(.playAndRecord, mode: .voiceChat,
                                  options: [.defaultToSpeaker, .allowBluetooth])
@@ -226,8 +277,8 @@ public final class CallCenter: NSObject, ObservableObject, CXProviderDelegate {
         URLSession.shared.dataTask(with: req) { [weak self] data, _, _ in
             guard let data = data else { return }
             DispatchQueue.main.async {
-                self?.player = try? AVAudioPlayer(data: data)
-                self?.player?.play()
+                let audioPlayer = try? AVAudioPlayer(data: data)
+                audioPlayer?.play()
                 self?.state = "playing"
             }
         }.resume()
@@ -248,7 +299,7 @@ public final class CallCenter: NSObject, ObservableObject, CXProviderDelegate {
 
     public func provider(_ provider: CXProvider, perform action: CXEndCallAction) {
         state = "ended"
-        player?.stop()
+        player.stop()
         stopAudio()
         action.fulfill()
     }
