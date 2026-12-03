@@ -69,6 +69,10 @@ public final class CallCenter: NSObject, ObservableObject, CXProviderDelegate {
     private var controller = CXCallController()
     private var timer: Timer?
     private var callId: String?
+    private var observers: [NSObjectProtocol] = []
+
+    /// 是否在通话中。中断、切路由之后的自动重建靠它判断。
+    private var inCall = false
 
     /// 来电显示的名字
     public var callerName: String = "砚川"
@@ -114,7 +118,13 @@ public final class CallCenter: NSObject, ObservableObject, CXProviderDelegate {
             self?.voipToken = token
         }
 
+        observeAudioSession()
         state = "ready"
+    }
+
+    deinit {
+        observers.forEach { NotificationCenter.default.removeObserver($0) }
+        observers.removeAll()
     }
 
     // MARK: - 推送
@@ -152,6 +162,8 @@ public final class CallCenter: NSObject, ObservableObject, CXProviderDelegate {
                   let pending = obj["pending"] as? [String: Any],
                   let id = pending["callId"] as? String else { return }
             DispatchQueue.main.async {
+                // 推送和轮询可能同时报到，同一个 callId 只弹一次
+                guard self?.callId != id else { return }
                 self?.callId = id
                 self?.ring()
                 self?.clearPending()
@@ -212,12 +224,14 @@ public final class CallCenter: NSObject, ObservableObject, CXProviderDelegate {
 
     // MARK: - 上行采集
 
-    /// 接听后开麦：采集 16k 单声道 PCM，边采边推。
+    /// 真正开麦。**只能从 didActivate 里调**，接听动作里直接开大概率静音。
     public func startAudio() {
         guard let cfg = settings, cfg.ready else {
             state = "no server"
             return
         }
+
+        inCall = true
 
         if let ws = cfg.wsURL("/stream") {
             upstream.connect(to: ws, token: cfg.token)
@@ -242,11 +256,85 @@ public final class CallCenter: NSObject, ObservableObject, CXProviderDelegate {
 
     /// 挂断就关麦，会话交回去。
     public func stopAudio() {
+        inCall = false
         capture.stop()
         upstream.close()
         sayChannel.close()
         player.stop()
         level = 0
+    }
+
+    // MARK: - 音频会话变化
+
+    private func observeAudioSession() {
+        let c = NotificationCenter.default
+
+        observers.append(c.addObserver(forName: AVAudioSession.interruptionNotification,
+                                       object: nil, queue: .main) { [weak self] note in
+            self?.handleInterruption(note)
+        })
+
+        observers.append(c.addObserver(forName: AVAudioSession.routeChangeNotification,
+                                       object: nil, queue: .main) { [weak self] note in
+            self?.handleRouteChange(note)
+        })
+
+        observers.append(c.addObserver(forName: AVAudioSession.mediaServicesWereResetNotification,
+                                       object: nil, queue: .main) { [weak self] _ in
+            self?.rebuildAudio(reason: "media-services-reset")
+        })
+    }
+
+    private func handleInterruption(_ note: Notification) {
+        guard let raw = note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt,
+              let type = AVAudioSession.InterruptionType(rawValue: raw) else { return }
+
+        switch type {
+        case .began:
+            state = "interrupted"
+        case .ended:
+            let optRaw = note.userInfo?[AVAudioSessionInterruptionOptionKey] as? UInt ?? 0
+            let options = AVAudioSession.InterruptionOptions(rawValue: optRaw)
+            if options.contains(.shouldResume) {
+                rebuildAudio(reason: "interruption-end")
+            }
+        @unknown default:
+            break
+        }
+    }
+
+    private func handleRouteChange(_ note: Notification) {
+        guard let raw = note.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt,
+              let reason = AVAudioSession.RouteChangeReason(rawValue: raw) else { return }
+
+        switch reason {
+        case .oldDeviceUnavailable, .newDeviceAvailable, .override:
+            rebuildAudio(reason: "route-change-" + String(raw))
+        default:
+            break
+        }
+    }
+
+    /// 采集和播放要一起重建。只重建采集的话，切完耳机就变成
+    /// 「你说话他听得见，他说话你听不着」。
+    private func rebuildAudio(reason: String) {
+        guard inCall else { return }
+
+        capture.stop()
+        player.close()
+
+        do {
+            try player.start()
+        } catch {
+            state = "player-fail: " + error.localizedDescription
+        }
+
+        do {
+            try capture.start()
+            state = "listening"
+        } catch {
+            state = "mic-fail: " + error.localizedDescription
+        }
     }
 
     // MARK: - 播放
@@ -293,7 +381,7 @@ public final class CallCenter: NSObject, ObservableObject, CXProviderDelegate {
 
     public func provider(_ provider: CXProvider, perform action: CXAnswerCallAction) {
         state = "answered"
-        startAudio()
+        // 不在这里开麦：音频通道要等 didActivate 才交出来
         action.fulfill()
     }
 
@@ -306,7 +394,16 @@ public final class CallCenter: NSObject, ObservableObject, CXProviderDelegate {
 
     public func provider(_ provider: CXProvider, perform action: CXStartCallAction) {
         state = "started"
-        startAudio()
         action.fulfill()
+    }
+
+    /// 系统把音频通道交出来，这时候才能开引擎。
+    public func provider(_ provider: CXProvider, didActivate audioSession: AVAudioSession) {
+        startAudio()
+    }
+
+    /// 通话被系统收回（插电话、Siri、媒体重置），把链路收干净。
+    public func provider(_ provider: CXProvider, didDeactivate audioSession: AVAudioSession) {
+        stopAudio()
     }
 }
