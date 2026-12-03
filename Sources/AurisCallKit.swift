@@ -68,8 +68,10 @@ public final class CallCenter: NSObject, ObservableObject, CXProviderDelegate {
     private var provider: CXProvider?
     private var controller = CXCallController()
     private var timer: Timer?
-    private var callId: String?
     private var observers: [NSObjectProtocol] = []
+
+    /// 当前正在响的那通电话的 id。推送和轮询可能撞在一起，靠它去重。
+    public private(set) var callId: String?
 
     /// 是否在通话中。中断、切路由之后的自动重建靠它判断。
     private var inCall = false
@@ -110,9 +112,9 @@ public final class CallCenter: NSObject, ObservableObject, CXProviderDelegate {
             self?.downstreamState = s.rawValue
         }
 
-        // 推送
-        push.onIncoming = { [weak self] _ in
-            self?.ring()
+        // 推送：把服务端下发的 callId 一并带进来，跟轮询去重
+        push.onIncoming = { [weak self] id in
+            self?.ring(callId: id)
         }
         push.onToken = { [weak self] token in
             self?.voipToken = token
@@ -162,10 +164,7 @@ public final class CallCenter: NSObject, ObservableObject, CXProviderDelegate {
                   let pending = obj["pending"] as? [String: Any],
                   let id = pending["callId"] as? String else { return }
             DispatchQueue.main.async {
-                // 推送和轮询可能同时报到，同一个 callId 只弹一次
-                guard self?.callId != id else { return }
-                self?.callId = id
-                self?.ring()
+                self?.ring(callId: id)
                 self?.clearPending()
             }
         }.resume()
@@ -181,7 +180,13 @@ public final class CallCenter: NSObject, ObservableObject, CXProviderDelegate {
     // MARK: - 来电
 
     /// 让系统弹出全屏来电界面。锁屏、勿扰、耳机、车载都能接。
-    public func ring() {
+    /// 同一个 callId 只弹一次：推送和轮询同时到也不会弹俩。
+    public func ring(callId id: String? = nil) {
+        if let id = id {
+            guard callId != id else { return }
+            callId = id
+        }
+
         guard let provider = provider else { state = "no provider"; return }
         state = "pressed"
 
@@ -375,6 +380,7 @@ public final class CallCenter: NSObject, ObservableObject, CXProviderDelegate {
     // MARK: - CXProviderDelegate
 
     public func providerDidReset(_ provider: CXProvider) {
+        callId = nil
         stopAudio()
         state = "reset"
     }
@@ -387,6 +393,7 @@ public final class CallCenter: NSObject, ObservableObject, CXProviderDelegate {
 
     public func provider(_ provider: CXProvider, perform action: CXEndCallAction) {
         state = "ended"
+        callId = nil
         player.stop()
         stopAudio()
         action.fulfill()
