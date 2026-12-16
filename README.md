@@ -65,7 +65,7 @@ CallKit 环境下的麦克风采集有三个坑，不处理就会永久静音：
 
 1. 把 `Sources/` 下的文件拖进你的工程。
 2. 把 `Sources/AurisCallKit.entitlements` 里的 `com.apple.developer.pushkit.unrestricted-voip` 合到你的 entitlements（没有这个键，CallKit 用不了）。
-3. 在 Info.plist 里加 `UIBackgroundModes`：`audio`、`voip`。
+3. 在 Info.plist 里加 `UIBackgroundModes`：`audio`、`voip`，还有 `NSMicrophoneUsageDescription`（少了它，接听后一开麦就会被系统 TCC 杀掉，SIGABRT）。
 4. App 启动时：
 
 ```swift
@@ -95,7 +95,8 @@ call.startPolling()        // 推送不可用时的兼底，不需要可以不�
 - CallKit 与 PushKit 都需要**真机调试**，模拟器不会弹来电界面，也拿不到 voip token。
 - VoIP 推送需要 Apple 开发者账号（个人开发者计划）和 APNs 证书，证书还没配。代码就位，链路未通。
 - 鉴权只有一个静态口令 `x-vox-token`，生产级需要 TLS、令牌轮换、重放防护。
-- 静音判定在服务端（800ms），客户端不做 VAD。
+- 静音判定在服务端（700ms），客户端不做 VAD。
+- `NSMicrophoneUsageDescription` 必须写：不写不会报错，是接听之后 didActivate 一开麦就被 TCC 杀。
 - 上行还是裸 PCM over ws，没上 Opus。一秒 32KB，蜂窝网络下不保险。
 - 中断恢复和 AEC 的代码就位，但**没在真机上跑过**。通话中来一通真电话能不能自己恢复，得实测。
 
